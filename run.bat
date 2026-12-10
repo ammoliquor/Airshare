@@ -8,10 +8,13 @@ echo   AirShare - Local High-Speed File Transfer
 echo ===================================================
 echo.
 
-:: Automatically kill any orphaned process holding port 3000
-for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr :3000 ^| findstr LISTENING') do (
-    echo Freeing port 3000 [PID: %%a]...
-    taskkill /F /PID %%a >nul 2>&1
+:: Free port 3000 from an orphaned AirShare (node.exe) instance. Matches port 3000 exactly
+:: (not 30000-30009) and leaves any non-Node program on the port alone.
+for /f "tokens=5" %%a in ('netstat -aon 2^>nul ^| findstr /R /C:":3000 .*LISTENING"') do (
+    tasklist /FI "PID eq %%a" /NH 2>nul | find /I "node.exe" >nul && (
+        echo Freeing port 3000 [PID: %%a]...
+        taskkill /F /PID %%a >nul 2>&1
+    )
 )
 
 :: Verify Node.js is installed

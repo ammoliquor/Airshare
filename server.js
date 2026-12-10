@@ -8,6 +8,7 @@ const os = require('os');
 const QRCode = require('qrcode');
 const archiver = require('archiver');
 const { exec } = require('child_process');
+const net = require('net');
 
 // Helper to instantiate zip archive across archiver versions (v7 vs v8+)
 function createZipArchive(options) {
@@ -22,9 +23,13 @@ function createZipArchive(options) {
 
 const app = express();
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({
+  server,
+  // Same Host/Origin rules as HTTP: other websites must not read or push the clipboard.
+  verifyClient: ({ req }) => isAllowedHost(req.headers.host) && isSameOrigin(req.headers.origin, req.headers.host)
+});
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const SHARED_FILES_MANIFEST = path.join(__dirname, 'shared_files.json');
 // Incoming files are held here until the user saves them to the chosen PC folder.
@@ -40,6 +45,49 @@ function getDefaultDownloadDir() {
 }
 
 const DEFAULT_DOWNLOAD_DIR = getDefaultDownloadDir();
+
+// Windows paths are case-insensitive: "C:\\...\\Xender" and "c:\\...\\xender" are the same folder.
+// Comparing them with === made the Shared Files list vanish depending on how AirShare was launched.
+function samePath(a, b) {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+// Make a client-supplied file name safe to write on Windows: no path parts, no characters
+// Windows forbids (a ':' would silently write into a hidden NTFS alternate data stream),
+// no reserved device names (CON, NUL, COM1...), no trailing dots/spaces.
+function sanitizeFilename(name) {
+  let clean = String(name || '').split(/[\\/]/).pop();
+  clean = clean.replace(/[<>:"|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/, '').trim();
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(clean)) clean = '_' + clean;
+  if (!clean || clean === '.' || clean === '..') clean = 'file';
+  // Keep names well under the Windows path limit, preserving the extension.
+  if (clean.length > 180) {
+    const ext = path.extname(clean).slice(0, 20);
+    clean = clean.slice(0, 180 - ext.length) + ext;
+  }
+  return clean;
+}
+
+// Names handed out to uploads that are still being written, so two simultaneous
+// uploads with the same name cannot both pick (and overwrite) the same file.
+const reservedNames = new Set();
+
+// Return a name that does not exist in dir yet: "name.ext", "name (1).ext", ...
+function uniqueName(dir, name, useReservations = false) {
+  const ext = path.extname(name);
+  const base = path.basename(name, ext);
+  let finalName = name;
+  let counter = 1;
+  const taken = (n) => fs.existsSync(path.join(dir, n)) ||
+    (useReservations && reservedNames.has(path.join(dir, n).toLowerCase()));
+  while (taken(finalName)) {
+    finalName = `${base} (${counter})${ext}`;
+    counter++;
+  }
+  return finalName;
+}
 
 // Helper to ensure a directory exists synchronously
 function ensureDirSync(dir) {
@@ -58,7 +106,7 @@ function loadConfig() {
         const resolved = path.resolve(data.downloadDir.trim());
         const oldUploadsDir = path.resolve(path.join(__dirname, 'uploads'));
         // If config was still pointing to old project ./uploads folder, migrate to user's PC Downloads
-        if (resolved === oldUploadsDir) {
+        if (samePath(resolved, oldUploadsDir)) {
           ensureDirSync(DEFAULT_DOWNLOAD_DIR);
           return { downloadDir: DEFAULT_DOWNLOAD_DIR };
         }
@@ -111,7 +159,7 @@ function loadSharedFiles() {
       const data = JSON.parse(fs.readFileSync(SHARED_FILES_MANIFEST, 'utf8'));
       if (Array.isArray(data)) {
         // Entries from older versions pointed at user folders; only staged files are tracked now.
-        return data.filter(item => item.folder && path.resolve(item.folder) === STAGING_DIR);
+        return data.filter(item => item.folder && samePath(item.folder, STAGING_DIR));
       }
     }
   } catch (err) {
@@ -135,7 +183,7 @@ let sharedFilesList = loadSharedFiles();
 function forgetSharedFilesIn(folder) {
   const target = path.resolve(folder);
   sharedFilesList = sharedFilesList.filter(
-    (item) => path.resolve(item.folder || target) !== target
+    (item) => !samePath(item.folder || target, target)
   );
   saveSharedFiles(sharedFilesList);
 }
@@ -144,7 +192,7 @@ function registerSharedFile(filename, size, folder) {
   const targetFolder = path.resolve(folder || STAGING_DIR);
   // Remove existing entry if re-uploaded
   sharedFilesList = sharedFilesList.filter(
-    (item) => !(item.name === filename && path.resolve(item.folder || targetFolder) === targetFolder)
+    (item) => !(item.name === filename && samePath(item.folder || targetFolder, targetFolder))
   );
 
   const entry = {
@@ -162,7 +210,7 @@ function registerSharedFile(filename, size, folder) {
 function unregisterSharedFile(filename, folder) {
   const targetFolder = path.resolve(folder || STAGING_DIR);
   sharedFilesList = sharedFilesList.filter(
-    (item) => !(item.name === filename && path.resolve(item.folder || targetFolder) === targetFolder)
+    (item) => !(item.name === filename && samePath(item.folder || targetFolder, targetFolder))
   );
   saveSharedFiles(sharedFilesList);
 }
@@ -175,7 +223,7 @@ function getActiveSharedFiles() {
   for (const item of sharedFilesList) {
     const itemFolder = path.resolve(item.folder || currentDir);
     // Only return items belonging to current download directory
-    if (itemFolder === currentDir) {
+    if (samePath(itemFolder, currentDir)) {
       const filePath = path.join(currentDir, item.name);
       if (fs.existsSync(filePath)) {
         try {
@@ -200,7 +248,7 @@ function getActiveSharedFiles() {
   if (modified) {
     sharedFilesList = sharedFilesList.filter(item => {
       const itemFolder = path.resolve(item.folder || currentDir);
-      if (itemFolder === currentDir) {
+      if (samePath(itemFolder, currentDir)) {
         return fs.existsSync(path.join(currentDir, item.name));
       }
       return true;
@@ -210,6 +258,37 @@ function getActiveSharedFiles() {
 
   return active;
 }
+
+// Block DNS-rebinding and cross-site requests. AirShare is only ever reached by IP address
+// or "localhost", so any other Host means a foreign domain resolving to this PC. And any
+// request carrying an Origin from a different site (e.g. a hidden form on a web page open
+// on the PC) is rejected, so other websites cannot drive the PC-only endpoints.
+function isAllowedHost(hostHeader) {
+  if (!hostHeader) return false;
+  let hostname;
+  try { hostname = new URL(`http://${hostHeader}`).hostname; } catch { return false; }
+  hostname = hostname.replace(/^\[|\]$/g, '');
+  return hostname === 'localhost' || net.isIP(hostname) !== 0;
+}
+
+function isSameOrigin(originHeader, hostHeader) {
+  if (!originHeader) return true; // non-browser clients and same-origin GETs send none
+  try {
+    return new URL(originHeader).host === hostHeader;
+  } catch {
+    return false;
+  }
+}
+
+app.use((req, res, next) => {
+  if (!isAllowedHost(req.headers.host)) {
+    return res.status(403).json({ error: 'Forbidden host' });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !isSameOrigin(req.headers.origin, req.headers.host)) {
+    return res.status(403).json({ error: 'Cross-site request blocked' });
+  }
+  next();
+});
 
 // Middleware
 app.use(express.json({ limit: '100mb' }));
@@ -227,7 +306,13 @@ function localOnly(req, res, next) {
 
 // Dynamically serve ONLY files that were transferred via AirShare
 app.use('/uploads', (req, res) => {
-  const decodedPath = decodeURI(req.path);
+  // decodeURIComponent (not decodeURI) so names containing # , & + ; etc. resolve correctly.
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(req.path);
+  } catch {
+    return res.status(400).send('Malformed file link');
+  }
   const safeFilename = path.basename(decodedPath);
   const currentDir = path.resolve(STAGING_DIR);
 
@@ -262,28 +347,32 @@ const storage = multer.diskStorage({
     cb(null, dir);
   },
   filename: (req, file, cb) => {
-    const dir = STAGING_DIR;
-    let name = file.originalname;
-    const ext = path.extname(name);
-    const base = path.basename(name, ext);
-    let finalPath = path.join(dir, name);
-    
-    let counter = 1;
-    while (fs.existsSync(finalPath)) {
-      name = `${base} (${counter})${ext}`;
-      finalPath = path.join(dir, name);
-      counter++;
-    }
+    const name = uniqueName(STAGING_DIR, sanitizeFilename(file.originalname), true);
+    const key = path.join(STAGING_DIR, name).toLowerCase();
+    reservedNames.add(key);
+    (req.reservedNames = req.reservedNames || []).push(key);
     cb(null, name);
   }
 });
 
-const upload = multer({ storage });
+// defParamCharset utf8: browsers send file names as UTF-8; multer's default (latin1)
+// turns "Café 🎵" into "CafÃ© ðµ".
+const upload = multer({ storage, defParamCharset: 'utf8' });
+
+function releaseReservations(req, res, next) {
+  res.on('close', () => {
+    (req.reservedNames || []).forEach((key) => reservedNames.delete(key));
+  });
+  next();
+}
 
 // Find local IPv4 address
 function getLocalIPAddress() {
   const interfaces = os.networkInterfaces();
+  // Virtual adapters (WSL/Hyper-V "vEthernet", VMs, Docker, VPNs) are unreachable from a phone.
+  const isVirtual = (name) => /vethernet|virtualbox|vmware|hyper-v|wsl|docker|vpn|tailscale|zerotier|hamachi|loopback/i.test(name);
   for (const name of Object.keys(interfaces)) {
+    if (isVirtual(name)) continue;
     for (const iface of interfaces[name]) {
       // Skip internal (loopback) and non-IPv4 addresses
       if (iface.family === 'IPv4' && !iface.internal) {
@@ -295,7 +384,9 @@ function getLocalIPAddress() {
     }
   }
   // Fallback to first non-internal IPv4 if no Wi-Fi/Ethernet matches explicitly
-  for (const name of Object.keys(interfaces)) {
+  // (real adapters first, virtual ones only as a last resort).
+  const names = Object.keys(interfaces).sort((a, b) => isVirtual(a) - isVirtual(b));
+  for (const name of names) {
     for (const iface of interfaces[name]) {
       if (iface.family === 'IPv4' && !iface.internal) {
         return iface.address;
@@ -329,13 +420,19 @@ app.get('/', (req, res) => {
       clipboard: sharedClipboard,
       downloadDir: getUploadsDir(),
       defaultDir: DEFAULT_DOWNLOAD_DIR,
-      isDefault: getUploadsDir() === DEFAULT_DOWNLOAD_DIR,
+      isDefault: samePath(getUploadsDir(), DEFAULT_DOWNLOAD_DIR),
       serverURL: serverURL,
       qrDataURL: cachedQrDataURL
     };
 
-    const injection = `<script>window.__INITIAL_DATA__ = ${JSON.stringify(initialData)};</script>`;
-    const modifiedHtml = html.replace('</head>', `${injection}\n</head>`);
+    // Escape "<" (and JS line separators) so clipboard text or file names can never close
+    // the <script> tag, and use a replacer function so "$&"-style text is inserted literally.
+    const json = JSON.stringify(initialData)
+      .replace(/</g, '\\u003c')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    const injection = `<script>window.__INITIAL_DATA__ = ${json};</script>`;
+    const modifiedHtml = html.replace('</head>', () => `${injection}\n</head>`);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(modifiedHtml);
   });
@@ -362,7 +459,7 @@ wss.on('connection', (ws) => {
           qrDataURL: qrUrl || '',
           downloadDir: getUploadsDir(),
           defaultDir: DEFAULT_DOWNLOAD_DIR,
-          isDefault: getUploadsDir() === DEFAULT_DOWNLOAD_DIR
+          isDefault: samePath(getUploadsDir(), DEFAULT_DOWNLOAD_DIR)
         }
       }));
     }
@@ -384,6 +481,7 @@ wss.on('connection', (ws) => {
       // Broadcast events (upload progress, clipboard updates, new file alerts) to other clients
       if (parsed.type === 'progress' || parsed.type === 'clipboard_update' || parsed.type === 'transfer_start' || parsed.type === 'transfer_complete') {
         if (parsed.type === 'clipboard_update') {
+          if (typeof parsed.text !== 'string') return; // ignore malformed updates
           sharedClipboard = parsed.text;
         }
         
@@ -446,6 +544,8 @@ app.get('/api/files/download-all', (req, res) => {
     console.error('Archiver error:', archErr);
     if (!res.headersSent) {
       res.status(500).send('Error creating ZIP archive');
+    } else {
+      res.destroy(archErr); // end the download as failed instead of leaving it hanging
     }
   });
 
@@ -466,7 +566,7 @@ app.get('/api/files/download-all', (req, res) => {
 });
 
 // Upload endpoint
-app.post('/api/upload', upload.array('files'), (req, res) => {
+app.post('/api/upload', releaseReservations, upload.array('files'), (req, res) => {
   if (!req.files || req.files.length === 0) {
     return res.status(400).json({ error: 'No files uploaded' });
   }
@@ -493,8 +593,8 @@ app.post('/api/upload', upload.array('files'), (req, res) => {
 
 // Add local file by path endpoint
 app.post('/api/add-by-path', localOnly, (req, res) => {
-  let { filepath } = req.body;
-  if (!filepath) {
+  let { filepath } = req.body || {};
+  if (!filepath || typeof filepath !== 'string') {
     return res.status(400).json({ error: 'Filepath is required' });
   }
 
@@ -512,18 +612,9 @@ app.post('/api/add-by-path', localOnly, (req, res) => {
     }
 
     const currentDir = path.resolve(STAGING_DIR);
-    let originalName = path.basename(filepath);
-    const ext = path.extname(originalName);
-    const base = path.basename(originalName, ext);
-    let finalName = originalName;
-    let finalDestination = path.join(currentDir, finalName);
-
-    let counter = 1;
-    while (fs.existsSync(finalDestination)) {
-      finalName = `${base} (${counter})${ext}`;
-      finalDestination = path.join(currentDir, finalName);
-      counter++;
-    }
+    ensureDirSync(currentDir);
+    const finalName = uniqueName(currentDir, sanitizeFilename(path.basename(filepath)), true);
+    const finalDestination = path.join(currentDir, finalName);
 
     // Copy the file to download folder
     fs.copyFileSync(filepath, finalDestination);
@@ -611,16 +702,8 @@ app.post('/api/files/save', localOnly, (req, res) => {
   try {
     ensureDirSync(destDir);
     for (const file of targets) {
-      const ext = path.extname(file.name);
-      const base = path.basename(file.name, ext);
-      let finalName = file.name;
-      let dest = path.join(destDir, finalName);
-      let counter = 1;
-      while (fs.existsSync(dest)) {
-        finalName = `${base} (${counter})${ext}`;
-        dest = path.join(destDir, finalName);
-        counter++;
-      }
+      const finalName = uniqueName(destDir, file.name);
+      const dest = path.join(destDir, finalName);
       fs.copyFileSync(path.join(STAGING_DIR, file.name), dest);
       saved.push({ name: file.name, savedAs: finalName });
     }
@@ -636,12 +719,12 @@ app.get('/api/config', (req, res) => {
   res.json({
     downloadDir: getUploadsDir(),
     defaultDir: DEFAULT_DOWNLOAD_DIR,
-    isDefault: getUploadsDir() === DEFAULT_DOWNLOAD_DIR
+    isDefault: samePath(getUploadsDir(), DEFAULT_DOWNLOAD_DIR)
   });
 });
 
 app.post('/api/config', localOnly, (req, res) => {
-  const { downloadDir } = req.body;
+  const { downloadDir } = req.body || {};
   if (!downloadDir || typeof downloadDir !== 'string' || downloadDir.trim() === '') {
     return res.status(400).json({ error: 'Folder path is required' });
   }
@@ -652,7 +735,7 @@ app.post('/api/config', localOnly, (req, res) => {
       type: 'config_update',
       downloadDir: updated,
       defaultDir: DEFAULT_DOWNLOAD_DIR,
-      isDefault: updated === DEFAULT_DOWNLOAD_DIR
+      isDefault: samePath(updated, DEFAULT_DOWNLOAD_DIR)
     });
     // Also broadcast files_uploaded so file lists refresh on all connected devices
     broadcast({
@@ -662,7 +745,7 @@ app.post('/api/config', localOnly, (req, res) => {
     res.json({
       success: true,
       downloadDir: updated,
-      isDefault: updated === DEFAULT_DOWNLOAD_DIR
+      isDefault: samePath(updated, DEFAULT_DOWNLOAD_DIR)
     });
   } catch (err) {
     console.error('Failed to change download folder:', err);
@@ -733,8 +816,8 @@ app.get('/api/clipboard', (req, res) => {
 });
 
 app.post('/api/clipboard', (req, res) => {
-  const { text } = req.body;
-  sharedClipboard = text || '';
+  const { text } = req.body || {};
+  sharedClipboard = typeof text === 'string' ? text : '';
   broadcast({
     type: 'clipboard_update',
     text: sharedClipboard
@@ -752,6 +835,15 @@ app.post('/api/open-folder', localOnly, (req, res) => {
     }
     res.json({ success: true, path: currentDir });
   });
+});
+
+// Errors thrown by routes or middleware (e.g. a failed upload) come back as JSON the app can
+// show, never as an HTML stack trace. Multer removes partially written files on error.
+app.use((err, req, res, next) => {
+  console.error('Request error:', err.message);
+  if (res.headersSent) return res.destroy(err);
+  const status = err.status || err.statusCode || (err.name === 'MulterError' ? 400 : 500);
+  res.status(status).json({ error: err.message || 'Unexpected server error' });
 });
 
 // Handle server errors (e.g. EADDRINUSE)
@@ -787,6 +879,8 @@ server.listen(PORT, () => {
     console.log('Press Ctrl+C to stop the server.');
   });
 
-  // Automatically open browser on PC
-  exec(`start http://localhost:${PORT}`);
+  // Automatically open browser on PC (AIRSHARE_NO_BROWSER=1 skips this, e.g. for tests)
+  if (!process.env.AIRSHARE_NO_BROWSER) {
+    exec(`start http://localhost:${PORT}`);
+  }
 });
