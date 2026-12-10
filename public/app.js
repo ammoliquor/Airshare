@@ -157,7 +157,7 @@ function handleInit(data) {
 
 // Handle clipboard updates from WebSocket
 function handleClipboardUpdate(text) {
-  clipboardTextarea.value = text;
+  clipboardTextarea.value = typeof text === 'string' ? text : '';
   
   // Show temporary status
   clipboardStatus.textContent = 'Synced';
@@ -233,9 +233,11 @@ function renderFilesList(files) {
     const fileItem = document.createElement('div');
     
     // Determine file class, label and icon
-    const ext = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
+    // Names without a dot (or dotfiles like ".env") have no extension.
+    const dot = file.name.lastIndexOf('.');
+    const ext = dot > 0 ? file.name.slice(dot).toLowerCase() : '';
     let fileTypeClass = 'other';
-    let typeLabel = ext ? ext.replace('.', '').toUpperCase() : 'FILE';
+    let typeLabel = ext ? ext.slice(1, 9).toUpperCase() : 'FILE';
     let iconSvg = '';
     
     const videoExts = ['.mp4', '.mov', '.mkv', '.avi', '.webm', '.3gp', '.m4v'];
@@ -273,7 +275,7 @@ function renderFilesList(files) {
         <div class="file-meta">
           <div class="file-title-row">
             <span class="file-title" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
-            <span class="file-badge file-badge-${fileTypeClass}">${typeLabel}</span>
+            <span class="file-badge file-badge-${fileTypeClass}">${escapeHtml(typeLabel)}</span>
           </div>
           <div class="file-details-row">
             <span class="file-size-chip">${formatBytes(file.size)}</span>
@@ -289,7 +291,7 @@ function renderFilesList(files) {
           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
           <span>Save</span>
         </button>
-        <a href="${file.url}" download="${encodeURIComponent(file.name)}" class="btn btn-secondary btn-small mobile-only-btn download-link">
+        <a href="${file.url}" download="${escapeHtml(file.name)}" class="btn btn-secondary btn-small mobile-only-btn download-link">
           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
           <span>Download</span>
         </a>
